@@ -70,6 +70,7 @@ public:
   void prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput = nullptr) override;
   bool ConstantInputGivesConstantOutput() const override { return true; }
   int GetPrewarmSamples() override { return _prewarm_samples; }
+  bool UpdateWeights(const std::vector<float>& weights) override;
 
 protected:
   void SetMaxBufferSize(int maxBufferSize) override;
@@ -153,8 +154,9 @@ private:
   bool _has_cached_prewarm_state = false;
   NAM_SAMPLE _cached_prewarm_input = 0.0;
   NAM_SAMPLE _cached_prewarm_output = 0.0;
+  size_t _num_weights = 0;
 
-  void _load_weights(std::vector<float>& weights);
+  void _load_weights(const std::vector<float>& weights);
   void PrewarmFromCache();
   void CacheStateAsPrewarmed();
   void ProcessChunk(const NAM_SAMPLE* input, NAM_SAMPLE* output, int num_frames);
@@ -189,6 +191,7 @@ A2FastModel<Channels>::A2FastModel(std::vector<float> weights, double expected_s
   }
 
   _load_weights(weights);
+  _num_weights = weights.size();
 
   // Receptive field = 1 (the sample being produced) + sum of per-layer lookbacks +
   // (head kernel - 1). The leading 1 matches the generic WaveNet's prewarm count
@@ -220,7 +223,7 @@ A2FastModel<Channels>::A2FastModel(std::vector<float> weights, double expected_s
 // We permute into column-major per-tap storage while reading.
 // -----------------------------------------------------------------------------
 template <int Channels>
-void A2FastModel<Channels>::_load_weights(std::vector<float>& weights)
+void A2FastModel<Channels>::_load_weights(const std::vector<float>& weights)
 {
   auto it = weights.begin();
   const auto end = weights.end();
@@ -294,6 +297,25 @@ void A2FastModel<Channels>::_load_weights(std::vector<float>& weights)
     ss << "A2FastModel: weight stream has " << std::distance(it, end) << " trailing bytes";
     throw std::runtime_error(ss.str());
   }
+}
+
+// -----------------------------------------------------------------------------
+// In-place weight replacement
+//
+// _load_weights() only writes into storage sized by the constructor, so this is
+// real-time safe. The size check comes first so that a bad stream can't leave the
+// model with a mix of old and new weights; it returns false without throwing or
+// allocating. Histories are kept; the cached prewarm state was computed with the
+// old weights, so it's invalidated.
+// -----------------------------------------------------------------------------
+template <int Channels>
+bool A2FastModel<Channels>::UpdateWeights(const std::vector<float>& weights)
+{
+  if (weights.size() != _num_weights)
+    return false;
+  _load_weights(weights);
+  _has_cached_prewarm_state = false;
+  return true;
 }
 
 // -----------------------------------------------------------------------------

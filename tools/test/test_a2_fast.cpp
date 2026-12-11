@@ -484,6 +484,95 @@ void test_process_realtime_safe_full()
   test_process_realtime_safe(8);
 }
 
+// UpdateWeights() swaps the weights mid-stream and keeps the model's state. The model
+// runs on the old weights for the first half of the input, gets the new weights and
+// continues without a Reset(). Then:
+// - within the receptive field after the swap, the output differs from a model that
+//   starts the second half from a reset (the history from the first half was kept);
+// - once the receptive field has passed, the output equals a model built from the new
+//   weights that was fed the same full input.
+// A Reset() after the swap must not reuse the prewarm state cached with the old
+// weights. The swap must not allocate. A weight stream of the wrong size must return false and
+// leave the model unchanged. The generic WaveNet doesn't support it.
+void test_update_weights(int channels)
+{
+  const auto cfg = build_a2_config(channels);
+  const int weight_count = a2_weight_count(channels);
+  const auto old_weights = make_deterministic_weights(weight_count, /*seed=*/0xA2FA500u + channels);
+  const auto new_weights = make_deterministic_weights(weight_count, /*seed=*/0xA2FA600u + channels);
+
+  auto fast_cfg = nam::wavenet::a2_fast::create_a2_fast_config(cfg, 48000.0);
+  auto make = [&](const std::vector<float>& w) {
+    std::vector<float> copy = w;
+    return fast_cfg->create(std::move(copy), 48000.0);
+  };
+  auto dsp = make(old_weights);
+  auto reference = make(new_weights);
+  auto restarted = make(new_weights);
+
+  const int block = 64;
+  const int rf = dsp->GetPrewarmSamples();
+  const int half = ((rf + block - 1) / block) * block; // block-aligned, longer than the receptive field
+  const auto input = make_test_input(2 * half + 2 * rf, 48000.0);
+  const std::vector<NAM_SAMPLE> first(input.begin(), input.begin() + half);
+  const std::vector<NAM_SAMPLE> second(input.begin() + half, input.end());
+
+  // Reference: new weights, full input.
+  const auto ref_full = run_dsp(*reference, input, block);
+  const std::vector<NAM_SAMPLE> ref_second(ref_full.begin() + half, ref_full.end());
+  // New weights, reset at the start of the second half.
+  const auto restarted_second = run_dsp(*restarted, second, block);
+
+  dsp->Reset(48000.0, block);
+  process_dsp(*dsp, first, block);
+  bool updated = false;
+  const std::string test_name = "A2FastModel<" + std::to_string(channels) + ">::UpdateWeights";
+  allocation_tracking::run_allocation_test_no_allocations(
+    nullptr, [&]() { updated = dsp->UpdateWeights(new_weights); }, nullptr, test_name.c_str());
+  assert(updated);
+  const auto cont_second = process_dsp(*dsp, second, block);
+
+  // History kept: right after the swap the output is not that of a reset model.
+  double max_diff_restart = 0.0;
+  for (int i = 0; i < rf; i++)
+    max_diff_restart = std::max(max_diff_restart, std::fabs(static_cast<double>(cont_second[i]) - restarted_second[i]));
+  assert(max_diff_restart > 1.0e-6);
+
+  // Past the receptive field the output only depends on the new weights and the input.
+  const std::vector<NAM_SAMPLE> cont_tail(cont_second.begin() + rf, cont_second.end());
+  const std::vector<NAM_SAMPLE> ref_tail(ref_second.begin() + rf, ref_second.end());
+  compare(ref_tail, cont_tail, channels, block, /*tol=*/1.0e-6);
+
+  // The prewarm state cached by the Reset() before the swap used the old weights; a
+  // Reset() after the swap must not reuse it.
+  compare(ref_full, run_dsp(*dsp, input, block), channels, block, /*tol=*/1.0e-12);
+
+  // A wrong-size stream is refused without changing the model.
+  auto checked = make(new_weights);
+  const auto expected = run_dsp(*checked, input, block);
+  std::vector<float> too_short(old_weights.begin(), old_weights.end() - 1);
+  bool refused_updated = true;
+  allocation_tracking::run_allocation_test_no_allocations(
+    nullptr, [&]() { refused_updated = checked->UpdateWeights(too_short); }, nullptr, test_name.c_str());
+  assert(!refused_updated);
+  compare(expected, run_dsp(*checked, input, block), channels, block, /*tol=*/1.0e-12);
+
+  auto generic_cfg = nam::wavenet::parse_config_json(cfg, 48000.0);
+  std::vector<float> w_generic = old_weights;
+  auto generic_dsp = generic_cfg.create(std::move(w_generic), 48000.0);
+  assert(!generic_dsp->UpdateWeights(new_weights));
+}
+
+void test_update_weights_lite()
+{
+  test_update_weights(3);
+}
+
+void test_update_weights_full()
+{
+  test_update_weights(8);
+}
+
 } // namespace test_a2_fast
 
 #endif // NAM_ENABLE_A2_FAST

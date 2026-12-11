@@ -103,6 +103,26 @@ public:
   /// \param output Output audio buffers. Same structure as input.
   /// \param num_frames Number of frames to process
   virtual void process(NAM_SAMPLE** input, NAM_SAMPLE** output, const int num_frames);
+
+  /// \brief Replace the model's weights in place, keeping its internal state (e.g. convolution histories)
+  ///
+  /// Lets a host switch between models of identical architecture without a Reset() or prewarm, e.g. when a
+  /// model's weights are recomputed while a control moves.
+  ///
+  /// Real-time safe: implementations don't allocate, lock or throw. Call it on the thread that calls process(),
+  /// between process() calls, never concurrently with process() or Reset().
+  ///
+  /// Only the A2 fast path (A2FastModel, built when NAM_ENABLE_A2_FAST is on) implements it. Every other model
+  /// type, including the generic WaveNet and container models, returns false.
+  /// \param weights Weights in the same order and count as the model file's "weights" array
+  /// \return true if the weights were replaced. false if this model type doesn't support it, or if the weight
+  ///   count doesn't match the model; the model is then unchanged.
+  virtual bool UpdateWeights(const std::vector<float>& weights)
+  {
+    (void)weights;
+    return false;
+  }
+
   /// \brief Get the sample rate at which the model was trained
   ///
   /// This remains unchanged by Reset(). Models that support arbitrary sample rates
